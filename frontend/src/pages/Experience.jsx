@@ -40,7 +40,12 @@ export default function Experience() {
     setLoading(true);
 
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:8002';
+      // For production (Cloud Run), the frontend is served from the same origin as the backend
+      // So we can use a relative URL. In development, we fallback to localhost:8002.
+      const apiUrl = window.location.origin === 'http://localhost:5177' 
+        ? 'http://localhost:8002' 
+        : window.location.origin;
+        
       const response = await axios.post(`${apiUrl}/analyze`, {
         text: userMessage
       });
