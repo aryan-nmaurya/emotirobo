@@ -40,10 +40,12 @@ export default function Experience() {
     setLoading(true);
 
     try {
-      // For production (Cloud Run), the frontend is served from the same origin as the backend
-      // So we can use a relative URL. In development, we fallback to localhost:8002.
-      const apiUrl = window.location.origin === 'http://localhost:5177' 
-        ? 'http://localhost:8002' 
+      // In development, Vite and FastAPI run on separate localhost ports. Use
+      // the backend directly for both localhost and 127.0.0.1; in production,
+      // the frontend is served by FastAPI and can use the same origin.
+      const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+      const apiUrl = isLocalDevelopment
+        ? `${window.location.protocol}//${window.location.hostname}:8080`
         : window.location.origin;
         
       const response = await axios.post(`${apiUrl}/analyze`, {

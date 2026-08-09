@@ -1,4 +1,5 @@
 import os
+import re
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -19,12 +20,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-NVIDIA_NIM_API_KEY = os.getenv("NVIDIA_NIM_API_KEY")
-
-client = OpenAI(
-  base_url = "https://integrate.api.nvidia.com/v1",
-  api_key = NVIDIA_NIM_API_KEY
+AI_API_KEY = (
+    os.getenv("AI_API_KEY")
+    or os.getenv("NVIDIA_NIM_API_KEY")
+    or os.getenv("OPENAI_API_KEY")
 )
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+AI_MODEL = os.getenv("AI_MODEL", "meta/llama-3.1-8b-instruct")
+
+client = OpenAI(base_url=AI_BASE_URL, api_key=AI_API_KEY) if AI_API_KEY else None
 
 class EmotionRequest(BaseModel):
     text: str
@@ -32,33 +36,50 @@ class EmotionRequest(BaseModel):
 class EmotionResponse(BaseModel):
     emotion: str
 
+def fallback_emotion(text: str) -> str:
+    text = re.sub(r"[^a-z0-9#]+", " ", text.lower()).strip()
+
+    # Achievement language often implies happiness without using the word
+    # "happy" explicitly. Keep these rules local so the app still works when
+    # the external model is unavailable or its credentials are rejected.
+    achievement_patterns = [
+        r"\b(?:got|won|earned|achieved|received|secured|landed|placed|ranked|came in)\b.{0,30}\b(?:#\s*1|1st|first(?:\s+place)?|number one)\b",
+        r"\b(?:first place|top spot|best score|highest score|passed my exam|got promoted|new job|promotion)\b",
+    ]
+    positive_words = [
+        "happy", "glad", "good", "great", "awesome", "amazing", "excellent",
+        "wonderful", "love", "proud", "excited", "grateful", "thankful",
+        "relieved", "success", "successful", "victory", "celebrate", "celebration",
+        "accomplished", "joy", "fun",
+    ]
+    if any(re.search(pattern, text) for pattern in achievement_patterns) or any(
+        re.search(rf"\b{re.escape(word)}\b", text) for word in positive_words
+    ):
+        return "happy"
+    if any(word in text for word in ["angry", "mad", "furious", "hate", "terrible", "enraged"]):
+        return "angry"
+    if any(word in text for word in ["sad", "cry", "depressed", "down", "failed", "lost", "rejected", "disappointed"]):
+        return "sad"
+    if any(word in text for word in ["wow", "omg", "surprised", "shocked"]):
+        return "surprised"
+    if any(word in text for word in ["scared", "fear", "terrified", "spooky"]):
+        return "scared"
+    if any(word in text for word in ["confused", "huh", "what", "puzzled"]):
+        return "confused"
+    return "neutral"
+
 @app.post("/analyze", response_model=EmotionResponse)
 async def analyze_emotion(request: EmotionRequest):
-    if not NVIDIA_NIM_API_KEY:
-        # Fallback simplistic rule-based logic
-        text = request.text.lower()
-        if any(word in text for word in ["happy", "good", "great", "awesome", "love"]):
-            return {"emotion": "happy"}
-        elif any(word in text for word in ["angry", "mad", "bad", "hate", "terrible"]):
-            return {"emotion": "angry"}
-        elif any(word in text for word in ["sad", "cry", "depressed", "down"]):
-            return {"emotion": "sad"}
-        elif any(word in text for word in ["wow", "omg", "surprised", "shocked"]):
-            return {"emotion": "surprised"}
-        elif any(word in text for word in ["scared", "fear", "terrified", "spooky"]):
-            return {"emotion": "scared"}
-        elif any(word in text for word in ["confused", "huh", "what", "puzzled"]):
-            return {"emotion": "confused"}
-        else:
-            return {"emotion": "neutral"}
+    if client is None:
+        return {"emotion": fallback_emotion(request.text)}
     
     try:
         completion = client.chat.completions.create(
-            model="meta/llama-3.1-8b-instruct",
+            model=AI_MODEL,
             messages=[
                 {
                     "role": "user",
-                    "content": f"You are an emotion classifier. Given a text, reply ONLY with one of the following seven words: 'happy', 'angry', 'sad', 'neutral', 'surprised', 'scared', or 'confused'. Do not provide any other text, explanation, or punctuation.\n\nText: {request.text}"
+                    "content": f"You are a context-aware emotion classifier. Infer the speaker's emotional state from the meaning, event, outcome, intent, and tone of the entire statement. Do not rely only on explicit emotion words. For example, 'I got 1st place' means happy, 'I failed my exam' means sad, and 'I cannot believe that happened' usually means surprised. Reply ONLY with one of these seven labels: happy, angry, sad, neutral, surprised, scared, or confused. Do not provide an explanation or punctuation.\n\nText: {request.text}"
                 }
             ],
             temperature=0.2,
@@ -79,25 +100,40 @@ async def analyze_emotion(request: EmotionRequest):
 
     except Exception as e:
         print(f"Error during API call: {e}")
-        return {"emotion": "neutral"}
+        return {"emotion": fallback_emotion(request.text)}
 
-# Serve static files from the frontend/dist directory
-# This should be at the end to not catch API routes
-frontend_dist_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", "dist")
-
-if os.path.exists(frontend_dist_path):
-    app.mount("/", StaticFiles(directory=frontend_dist_path, html=True), name="static")
-
-@app.get("/{full_path:path}")
-async def serve_react_app(full_path: str):
-    index_path = os.path.join(frontend_dist_path, "index.html")
-    if os.path.exists(index_path):
-        return FileResponse(index_path)
-    return {"error": "Frontend not built or path not found"}
-
+# API routes should come first
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+# Then serve specific static assets if needed, or just let the catch-all handle it
+# But we must serve the assets folder directly for performance
+frontend_dist_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", "dist")
+assets_path = os.path.join(frontend_dist_path, "assets")
+
+if os.path.exists(assets_path):
+    app.mount("/assets", StaticFiles(directory=assets_path), name="assets")
+
+# Specific route for the robot model and other public files
+public_path = frontend_dist_path
+@app.get("/RobotExpressive.glb")
+async def serve_model():
+    return FileResponse(os.path.join(public_path, "RobotExpressive.glb"))
+
+# The catch-all route for the React SPA
+@app.get("/{full_path:path}")
+async def serve_react_app(full_path: str):
+    # If the path looks like a file (has an extension), try to serve it from dist
+    file_path = os.path.join(frontend_dist_path, full_path)
+    if os.path.isfile(file_path):
+        return FileResponse(file_path)
+    
+    # Otherwise, serve index.html for React Router to handle the route
+    index_path = os.path.join(frontend_dist_path, "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    return {"error": "Frontend not built or index.html missing"}
 
 if __name__ == "__main__":
     import uvicorn
